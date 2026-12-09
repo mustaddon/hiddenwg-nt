@@ -11,3 +11,5 @@ General requirements:
 
 `wireguard-nt.sln` may be opened in Visual Studio for development and building. Be sure to run `bcdedit /set testsigning on` and then reboot before to enable unsigned driver loading. The default run sequence (F5) in Visual Studio will build the example project and its dependencies.
 
+The example runs the built-in demo when started without arguments. Pass a WireGuard configuration file as the optional first argument to use its interface address, keys, peer endpoint, and allowed IPs instead: `example.exe path\to\tunnel.conf`. This example accepts one `[Peer]` section; DNS settings are ignored.
+
