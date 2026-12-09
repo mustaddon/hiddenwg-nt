@@ -221,7 +221,7 @@ SocketSendNblsToPeer(WG_PEER *Peer, NET_BUFFER_LIST *First, BOOLEAN *AllKeepaliv
         for (NET_BUFFER *Nb = NET_BUFFER_LIST_FIRST_NB(Nbl); Nb; Nb = NET_BUFFER_NEXT_NB(Nb))
         {
             BOOLEAN IsKeepalive = NET_BUFFER_DATA_LENGTH(Nb) == MessageDataLen(0);
-            AddHiddenData(Nb, Peer, IsKeepalive);
+            AddHiddenData(Nb, Peer, NET_BUFFER_DATA_LENGTH(Nb));
             NET_BUFFER_WSK_BUF(Nb)->Buffer.Mdl = NET_BUFFER_CURRENT_MDL(Nb);
             NET_BUFFER_WSK_BUF(Nb)->Buffer.Length = NET_BUFFER_DATA_LENGTH(Nb);
             NET_BUFFER_WSK_BUF(Nb)->Buffer.Offset = NET_BUFFER_CURRENT_MDL_OFFSET(Nb);
@@ -300,7 +300,7 @@ SocketSendBufferToPeer(WG_PEER *Peer, CONST VOID *Buffer, ULONG Len)
         return Status;
     Ctx->Buffer.Length = Len;
     Ctx->Buffer.Offset = 0;
-    Ctx->Buffer.Mdl = MemAllocateDataAndMdlChain(Len + HIDDEN_HS_LEN);
+    Ctx->Buffer.Mdl = MemAllocateDataAndMdlChain(Len + HIDDEN_HEADER_LEN);
     if (!Ctx->Buffer.Mdl)
         goto cleanupCtx;
     AddHiddenHandshake(&Ctx->Buffer, ((UINT8 *)Buffer), Peer);
@@ -358,10 +358,10 @@ SocketSendBufferAsReplyToNbl(WG_DEVICE *Wg, CONST NET_BUFFER_LIST *InNbl, CONST 
         return Status;
     Ctx->Buffer.Length = Len;
     Ctx->Buffer.Offset = 0;
-    Ctx->Buffer.Mdl = MemAllocateDataAndMdlChain(Len + HIDDEN_HS_LEN);
-    if (!Ctx->Buffer.Mdl)
+    Ctx->Buffer.Mdl = MemAllocateDataAndMdlChain(Len + HIDDEN_HEADER_LEN);
+    if (!Ctx->Buffer.Mdl
+        || !AddHiddenHandshakeCookie(&Ctx->Buffer, ((UINT8 *)Buffer), Wg))
         goto cleanupCtx;
-    AddHiddenHandshakeCookie(&Ctx->Buffer, ((UINT8 *)Buffer), Wg);
     RtlCopyMemory((UCHAR *)MmGetMdlVirtualAddress(Ctx->Buffer.Mdl) + (Ctx->Buffer.Length - Len), Buffer, Len);
     Ctx->Wg = Wg;
     IoInitializeIrp(&Ctx->Irp, sizeof(Ctx->IrpBuffer), 1);

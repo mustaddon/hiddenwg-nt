@@ -3,12 +3,6 @@
 #include "peerlookup.h"
 #include "queueing.h"
 
-
-#define XOR_HEAD(skb, mask) ((UINT8 *)(skb))[0]=(((UINT8 *)(skb))[0]&0xF0)|((((UINT8 *)(skb))[0]^((UINT8 *)(mask))[3])&0x0F)
-#define MASK_HLEN(val, mask) ((val)^((UINT8 *)(mask))[7])
-#define SKB_HLEN(skb, qlen, mask) ((((UINT8 *)(skb))[0]&1) == 0 ? qlen : qlen + MASK_HLEN(((UINT8 *)(skb))[qlen], mask))
-
-
 static VOID xor_mac2(VOID *skb, SIZE_T len, UINT32 zero, UINT32 *mask)
 {
    UINT32 UNALIGNED *ptr = (UINT32 UNALIGNED *)((UINT8 *)skb + len - 16);
@@ -51,6 +45,11 @@ static VOID xor_data(VOID *skb, UINT32 *mask)
    ptr[3] ^= zero^mask[3];
 }
 
+static void xor_head(UINT8 *quic, UINT8 *mask)
+{
+    quic[0] = (quic[0]&0xF0)|((quic[0]^mask[3])&0x0F);
+    quic[1] ^= mask[7];
+}
 
 _Use_decl_annotations_
 BOOLEAN PrepareNetBufferListHidden(NET_BUFFER_LIST *Nbl, WG_DEVICE *wg) 
@@ -63,67 +62,62 @@ BOOLEAN PrepareNetBufferListHidden(NET_BUFFER_LIST *Nbl, WG_DEVICE *wg)
     if (!NT_SUCCESS(MemCopyFromMdl(data, buffer->Mdl, buffer->Offset, MESSAGE_MINIMUM_LENGTH)))
         return FALSE;
 
-    XOR_HEAD(data, wg->StaticIdentity.StaticPublic);
+    xor_head(data, wg->StaticIdentity.StaticPublic);
+
+    if ((data[0] & 0xE0) != 0x40)
+        return FALSE;
 
     int type;
-    ULONG hlen;
+    ULONG hlen = 0;
 
-#define __add_offset_and_pull_data(len) \
-    buffer->Offset += hlen; \
-    buffer->Length -= hlen; \
-    NET_BUFFER_DATA_LENGTH(NET_BUFFER_LIST_FIRST_NB(Nbl)) -= hlen; \
-    if (!NT_SUCCESS(MemCopyFromMdl(data, buffer->Mdl, buffer->Offset, len))) return FALSE;
-
-//#define __add_offset_and_pull_data(len) \
-//    NdisAdvanceNetBufferDataStart(NET_BUFFER_LIST_FIRST_NB(Nbl), hlen, FALSE, NULL); \
-//    buffer->Offset += hlen; \
-//    buffer->Length -= hlen; \
-//    data = MemGetValidatedNetBufferListData(Nbl); \
-//    if (!data || !NT_SUCCESS(MemCopyFromMdl(data, buffer->Mdl, buffer->Offset, len))) return FALSE;
-
-
-    if ((data[0] & 0x80) == 0)
+    if ((data[0] & 1) == 0)
     {
         type = MESSAGE_TYPE_DATA;
-
-        if ((data[0] & 1))
-        {
-            hlen = SKB_HLEN(data, sizeof(struct QUIC_data), wg->StaticIdentity.StaticPublic);
-            if (buffer->Length < hlen + MESSAGE_MINIMUM_LENGTH)
-                return FALSE;
-            __add_offset_and_pull_data(sizeof(MESSAGE_DATA));
-        }
-
         xor_data(data, (UINT32 *)wg->StaticIdentity.StaticPublic);
     }
     else
     {
-        if(data[5] != 3)
-        {
-            type = MESSAGE_TYPE_HANDSHAKE_INITIATION;
-            hlen = SKB_HLEN(data, sizeof(struct QUIC_init), wg->StaticIdentity.StaticPublic);
-            if (buffer->Length < hlen + sizeof(MESSAGE_HANDSHAKE_INITIATION))
-                return FALSE;
-            __add_offset_and_pull_data(sizeof(MESSAGE_HANDSHAKE_INITIATION));
-            xor_init(data, (UINT32 *)wg->StaticIdentity.StaticPublic);
-        }
-        else if(data[9] != 0)
-        {
-            type = MESSAGE_TYPE_HANDSHAKE_RESPONSE;
-            hlen = SKB_HLEN(data, sizeof(struct QUIC_resp), wg->StaticIdentity.StaticPublic);
-            if (buffer->Length < hlen + sizeof(MESSAGE_HANDSHAKE_RESPONSE))
-                return FALSE;
-            __add_offset_and_pull_data(sizeof(MESSAGE_HANDSHAKE_RESPONSE));
-            xor_resp(data, (UINT32 *)wg->StaticIdentity.StaticPublic);
-        }
-        else 
-        {
-            type = MESSAGE_TYPE_HANDSHAKE_COOKIE;
-            hlen = SKB_HLEN(data, sizeof(struct QUIC_cook), wg->StaticIdentity.StaticPublic);
-            if (buffer->Length < hlen + sizeof(MESSAGE_HANDSHAKE_COOKIE))
-                return FALSE;
-            __add_offset_and_pull_data(sizeof(MESSAGE_HANDSHAKE_COOKIE));
-            xor_cook(data, (UINT32 *)wg->StaticIdentity.StaticPublic);
+        type = (int)data[1]>>6;
+        hlen = sizeof(struct quic_short_like) + (data[1]&HIDDEN_NOIZE);
+
+        if (buffer->Length < hlen)
+            return FALSE;
+
+        //NdisAdvanceNetBufferDataStart(NET_BUFFER_LIST_FIRST_NB(Nbl), hlen, FALSE, NULL); 
+        buffer->Offset += hlen;
+        buffer->Length -= hlen;
+        NET_BUFFER_DATA_LENGTH(NET_BUFFER_LIST_FIRST_NB(Nbl)) -= hlen;
+        //if (!(data = MemGetValidatedNetBufferListData(Nbl)) return FALSE;
+        
+        switch (type) {
+            case MESSAGE_TYPE_HANDSHAKE_INITIATION:
+                if ((buffer->Length < sizeof(MESSAGE_HANDSHAKE_INITIATION))
+                    || !NT_SUCCESS(MemCopyFromMdl(data, buffer->Mdl, buffer->Offset, sizeof(MESSAGE_HANDSHAKE_INITIATION)))) 
+                    return FALSE;
+                xor_init(data, (UINT32 *)wg->StaticIdentity.StaticPublic);
+                break;
+
+            case MESSAGE_TYPE_HANDSHAKE_RESPONSE:
+                if ((buffer->Length < sizeof(MESSAGE_HANDSHAKE_RESPONSE))
+                    || !NT_SUCCESS(MemCopyFromMdl(data, buffer->Mdl, buffer->Offset, sizeof(MESSAGE_HANDSHAKE_RESPONSE)))) 
+                    return FALSE;
+                xor_resp(data, (UINT32 *)wg->StaticIdentity.StaticPublic);
+                break;
+                
+            case MESSAGE_TYPE_HANDSHAKE_COOKIE:
+                if ((buffer->Length < sizeof(MESSAGE_HANDSHAKE_COOKIE))
+                    || !NT_SUCCESS(MemCopyFromMdl(data, buffer->Mdl, buffer->Offset, sizeof(MESSAGE_HANDSHAKE_COOKIE)))) 
+                    return FALSE;
+                xor_cook(data, (UINT32 *)wg->StaticIdentity.StaticPublic);
+                break;
+                
+            case 0:
+                if ((buffer->Length < MESSAGE_MINIMUM_LENGTH)
+                    || !NT_SUCCESS(MemCopyFromMdl(data, buffer->Mdl, buffer->Offset, sizeof(MESSAGE_DATA)))) 
+                    return FALSE;
+                xor_data(data, (UINT32 *)wg->StaticIdentity.StaticPublic);
+                type = MESSAGE_TYPE_DATA;
+                break;
         }
     }
 
@@ -132,121 +126,38 @@ BOOLEAN PrepareNetBufferListHidden(NET_BUFFER_LIST *Nbl, WG_DEVICE *wg)
     return TRUE;
 }
 
-#undef __add_offset_and_pull_data
-
-#define QUIC_START(flags) \
-   quic->flags = flags; \
-   quic->version = CpuToBe32(1);
-
-#define QUIC_END(data, quic, hlen) \
-   quic->token_len = 0; \
-   quic->data_len = CpuToBe16(0x4000 | (sizeof(*data)+hlen));
-
-#define QUIC_HLEN(quic, hlen, mask) \
-   if (hlen > 0) { \
-       if (hlen > 1) CryptoRandom((UINT8 *)quic+sizeof(*quic)+1, hlen-1); \
-       ((UINT8 *)quic)[sizeof(*quic)]=(UINT8)MASK_HLEN(hlen, mask); \
-    }
-
-static VOID add_quick_init(
-   MESSAGE_HANDSHAKE_INITIATION *data, 
-   struct QUIC_init *quic,
-   UINT8 flags,
-   SIZE_T hlen,
-   UINT8 *mask)
-{
-   QUIC_START(flags);
-
-   quic->DCID_len = sizeof(quic->DCID);
-   CryptoRandom(quic->DCID, sizeof(quic->DCID));
-
-   quic->SCID_len = sizeof(quic->SCID);
-   memcpy(quic->SCID, &data->SenderIndex, sizeof(quic->SCID));
-
-   QUIC_END(data, quic, hlen);
-   QUIC_HLEN(quic, hlen, mask);
-}
-
-static VOID add_quick_resp(
-   MESSAGE_HANDSHAKE_RESPONSE *data, 
-   struct QUIC_resp *quic,
-   UINT8 flags,
-   SIZE_T hlen,
-   UINT8 *mask)
-{
-   QUIC_START(flags);
-
-   quic->DCID_len = sizeof(quic->DCID);
-   memcpy(quic->DCID, &data->ReceiverIndex, sizeof(quic->DCID));
-
-   quic->SCID_len = sizeof(quic->SCID);
-   memcpy(quic->SCID, &data->SenderIndex, sizeof(quic->SCID));
-
-   QUIC_END(data, quic, hlen);
-   QUIC_HLEN(quic, hlen, mask);
-}
-
-static VOID add_quick_cook(
-   MESSAGE_HANDSHAKE_COOKIE *data, 
-   struct QUIC_cook *quic,
-   UINT8 flags,
-   SIZE_T hlen,
-   UINT8 *mask)
-{
-   QUIC_START(flags);
-
-   quic->DCID_len = sizeof(quic->DCID);
-   memcpy(quic->DCID, &data->ReceiverIndex, sizeof(quic->DCID));
-
-   quic->SCID_len = 0;
-
-   QUIC_END(data, quic, hlen);
-   QUIC_HLEN(quic, hlen, mask);
-}
-
 VOID AddHiddenHandshake(WSK_BUF *wsk, UINT8 *buffer, WG_PEER *peer)
 {
     UINT8 *quic = MmGetMdlVirtualAddress(wsk->Mdl);
     if (!quic) return;
 
     UINT8 type = buffer[0];
-    CryptoRandom(buffer, sizeof(UINT32));
-    ULONG hlen = buffer[0]&HIDDEN_NOIZE;
-    UINT8 flags = (hlen>0 ? 0xC1 : 0xC0) | (buffer[1]&0x0E);
-   
+    UINT64 r = HiddenFastRandomU64();
+    *(UINT32 *)buffer = (UINT32)(r >> 32);
+    ULONG hlen = (ULONG)(r & HIDDEN_NOIZE);
+    if(hlen>0) HiddenFastRandomBytes(quic + sizeof(struct quic_short_like), hlen);
+    quic[0] = ((r >> 16) & 0x1E) | 0x41;
+    quic[1] = (UINT8)((type << 6) | hlen);
+    wsk->Length += sizeof(struct quic_short_like) + hlen;
+
     switch (type) {
         case MESSAGE_TYPE_HANDSHAKE_INITIATION:
-            wsk->Length += sizeof(struct QUIC_init) + hlen;
-            add_quick_init(
-                (MESSAGE_HANDSHAKE_INITIATION *)buffer,
-                (struct QUIC_init *)quic, 
-                flags, hlen, peer->Handshake.RemoteStatic);
             xor_init(buffer, (UINT32 *)peer->Handshake.RemoteStatic);
             break;
 
         case MESSAGE_TYPE_HANDSHAKE_RESPONSE:
-            wsk->Length += sizeof(struct QUIC_resp) + hlen;
-            add_quick_resp(
-                (MESSAGE_HANDSHAKE_RESPONSE *)buffer,
-                (struct QUIC_resp *)quic, 
-                flags, hlen, peer->Handshake.RemoteStatic);
             xor_resp(buffer, (UINT32 *)peer->Handshake.RemoteStatic);
             break;
 
         case MESSAGE_TYPE_HANDSHAKE_COOKIE:
-            wsk->Length += sizeof(struct QUIC_cook) + hlen;
-            add_quick_cook(
-                (MESSAGE_HANDSHAKE_COOKIE *)buffer,
-                (struct QUIC_cook *)quic, 
-                flags, hlen, peer->Handshake.RemoteStatic);
             xor_cook(buffer, (UINT32 *)peer->Handshake.RemoteStatic);
             break;
     }
 
-    XOR_HEAD(quic, peer->Handshake.RemoteStatic);
+    xor_head(quic, peer->Handshake.RemoteStatic);
 }
 
-VOID AddHiddenHandshakeCookie(WSK_BUF *wsk, UINT8 *buffer, WG_DEVICE *wg)
+BOOLEAN AddHiddenHandshakeCookie(WSK_BUF *wsk, UINT8 *buffer, WG_DEVICE *wg)
 {
     WG_PEER *peer = NULL;
 
@@ -255,36 +166,171 @@ VOID AddHiddenHandshakeCookie(WSK_BUF *wsk, UINT8 *buffer, WG_DEVICE *wg)
             INDEX_HASHTABLE_HANDSHAKE | INDEX_HASHTABLE_KEYPAIR, 
             ((MESSAGE_HANDSHAKE_COOKIE *)buffer)->ReceiverIndex, 
             &peer))
-        return;
+        return FALSE;
    
     AddHiddenHandshake(wsk, buffer, peer);
+    PeerPut(peer);
+    return TRUE;
 }
 
-VOID AddHiddenData(NET_BUFFER *nb, WG_PEER *peer, BOOLEAN isKeepalive)
+VOID AddHiddenData(NET_BUFFER *nb, WG_PEER *peer, ULONG dataLen)
 {
     UINT8 *quic = MemGetValidatedNetBufferData(nb);
     UINT8 *buffer = quic;
+    UINT64 r = HiddenFastRandomU64();
 
-    if (!isKeepalive 
-        || NET_BUFFER_CURRENT_MDL_OFFSET(nb) > 0
-        || MmGetMdlByteCount(NET_BUFFER_CURRENT_MDL(nb)) < (MessageDataLen(0) + HIDDEN_HS_LEN)) 
+    *(UINT32 *)buffer = (UINT32)(r >> 32);
+
+    if (dataLen > 896)
     {
-        quic[0] = (((UINT8)KeQueryInterruptTime())&0x1E) | 0x40;
+        quic[0] = (*(UINT32 *)buffer & 0x1E) | 0x40;
     }
     else
     {
-        ULONG hlen = (((UINT32 *)buffer)[0] = (UINT32)KeQueryInterruptTime())&HIDDEN_NOIZE;
-        if (!hlen) hlen = 1;
-        buffer += sizeof(struct QUIC_data) + hlen;
-        NET_BUFFER_DATA_LENGTH(nb) += sizeof(struct QUIC_data) + hlen;
-        memmove(buffer, quic, MessageDataLen(0));
-        if (hlen > 1) CryptoRandom(quic+sizeof(struct QUIC_data)+1, hlen-1);
-        quic[0] = (quic[0]&0x1E) | 0x41;
-        quic[sizeof(struct QUIC_data)] = (UINT8)MASK_HLEN(hlen, peer->Handshake.RemoteStatic);
+        UINT8 hlen = (UINT8)(r & HIDDEN_NOIZE);
+        ULONG qlen = (ULONG)sizeof(struct quic_short_like) + hlen;
+        buffer += qlen;
+        NET_BUFFER_DATA_LENGTH(nb) += qlen;
+        memmove(buffer, quic, dataLen);
+        if (hlen > 0) HiddenFastRandomBytes(quic+sizeof(struct quic_short_like), hlen);
+        quic[0] = ((r >> 16) & 0x1E) | 0x41;
+        quic[1] = hlen;
     }
 
-    memcpy(&quic[1], &((MESSAGE_DATA *)buffer)->KeyIdx, 3);
     xor_data(buffer, (UINT32 *)peer->Handshake.RemoteStatic);
-    XOR_HEAD(quic, peer->Handshake.RemoteStatic);
+    xor_head(quic, peer->Handshake.RemoteStatic);
+}
+
+#define HIDDEN_RNG_MAX_GROUPS 64
+#define HIDDEN_RNG_SEED_MULTIPLIER 0x9E3779B97F4A7C15ULL
+#define HIDDEN_RNG_MULTIPLIER 0x2545F4914F6CDD1DULL
+
+typedef struct DECLSPEC_ALIGN(64) _HIDDEN_RNG_STATE {
+    volatile UINT64 Value;
+} HIDDEN_RNG_STATE;
+
+static HIDDEN_RNG_STATE FastRngState[HIDDEN_RNG_MAX_GROUPS * MAXIMUM_PROC_PER_GROUP];
+static UINT64 FastRngSeed;
+
+static __forceinline SIZE_T HiddenRandomProcessorIndex(_In_ PROCESSOR_NUMBER *Processor)
+{
+    return (SIZE_T)Processor->Group * MAXIMUM_PROC_PER_GROUP + Processor->Number;
+}
+
+static __forceinline UINT64 HiddenRandomNext(_Inout_ volatile UINT64 *State)
+{
+    UINT64 X = *State;
+    X ^= X >> 12;
+    X ^= X << 25;
+    X ^= X >> 27;
+    *State = X;
+    return X * HIDDEN_RNG_MULTIPLIER;
+}
+
+static volatile UINT64 *HiddenRandomAcquireState(_Out_ KIRQL *OldIrql, _Out_ BOOLEAN *Raised)
+{
+    PROCESSOR_NUMBER Processor;
+    SIZE_T Index;
+    UINT64 Seed;
+
+    *Raised = KeGetCurrentIrql() < DISPATCH_LEVEL;
+    if (*Raised)
+        KeRaiseIrql(DISPATCH_LEVEL, OldIrql);
+
+    KeGetCurrentProcessorNumberEx(&Processor);
+    Index = HiddenRandomProcessorIndex(&Processor);
+    if (Index >= RTL_NUMBER_OF(FastRngState))
+        return NULL;
+
+    if (FastRngState[Index].Value == 0) {
+        Seed = FastRngSeed ^ (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
+        Seed ^= ((UINT64)Index + 1) * HIDDEN_RNG_SEED_MULTIPLIER;
+        if (Seed == 0)
+            Seed = 0xDEADBEEFCAFEBABEULL;
+        FastRngState[Index].Value = Seed;
+    }
+
+    return &FastRngState[Index].Value;
+}
+
+static __forceinline VOID HiddenRandomReleaseState(_In_ KIRQL OldIrql, _In_ BOOLEAN Raised)
+{
+    if (Raised)
+        KeLowerIrql(OldIrql);
+}
+
+VOID HiddenRandomDriverEntry(VOID)
+{
+    ULONG ProcessorIndex;
+    ULONG ProcessorCount = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+
+    CryptoRandom(&FastRngSeed, sizeof(FastRngSeed));
+    if (FastRngSeed == 0)
+        FastRngSeed = 0xDEADBEEFCAFEBABEULL;
+
+    for (ProcessorIndex = 0; ProcessorIndex < ProcessorCount; ++ProcessorIndex) {
+        PROCESSOR_NUMBER Processor;
+        SIZE_T Index;
+        UINT64 Seed;
+
+        if (!NT_SUCCESS(KeGetProcessorNumberFromIndex(ProcessorIndex, &Processor)))
+            continue;
+        Index = HiddenRandomProcessorIndex(&Processor);
+        if (Index >= RTL_NUMBER_OF(FastRngState))
+            continue;
+
+        CryptoRandom(&Seed, sizeof(Seed));
+        Seed ^= (UINT64)KeQueryPerformanceCounter(NULL).QuadPart;
+        Seed ^= ((UINT64)Index + 1) * HIDDEN_RNG_SEED_MULTIPLIER;
+        if (Seed == 0)
+            Seed = 0xDEADBEEFCAFEBABEULL;
+        FastRngState[Index].Value = Seed;
+    }
+}
+
+_Use_decl_annotations_
+UINT64 HiddenFastRandomU64(VOID)
+{
+    KIRQL OldIrql = PASSIVE_LEVEL;
+    BOOLEAN Raised;
+    volatile UINT64 *State = HiddenRandomAcquireState(&OldIrql, &Raised);
+    UINT64 Result;
+
+    if (State)
+        Result = HiddenRandomNext(State);
+    else
+        CryptoRandom(&Result, sizeof(Result));
+
+    HiddenRandomReleaseState(OldIrql, Raised);
+    return Result;
+}
+
+_Use_decl_annotations_
+VOID HiddenFastRandomBytes(VOID *Buffer, SIZE_T Length)
+{
+    UINT8 *Output = (UINT8 *)Buffer;
+    KIRQL OldIrql = PASSIVE_LEVEL;
+    BOOLEAN Raised;
+    volatile UINT64 *State = HiddenRandomAcquireState(&OldIrql, &Raised);
+
+    if (!State) {
+        CryptoRandom(Buffer, Length);
+        HiddenRandomReleaseState(OldIrql, Raised);
+        return;
+    }
+
+    while (Length >= sizeof(UINT64)) {
+        UINT64 Value = HiddenRandomNext(State);
+        RtlCopyMemory(Output, &Value, sizeof(Value));
+        Output += sizeof(Value);
+        Length -= sizeof(Value);
+    }
+
+    if (Length) {
+        UINT64 Value = HiddenRandomNext(State);
+        RtlCopyMemory(Output, &Value, Length);
+    }
+
+    HiddenRandomReleaseState(OldIrql, Raised);
 }
 

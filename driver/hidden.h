@@ -22,50 +22,25 @@ BOOLEAN PrepareNetBufferListHidden(_Inout_ NET_BUFFER_LIST *Nbl, _In_ WG_DEVICE 
 
 VOID AddHiddenHandshake(WSK_BUF *wsk, UINT8 *buffer, WG_PEER *peer);
 
-VOID AddHiddenHandshakeCookie(WSK_BUF *wsk, UINT8 *buffer, WG_DEVICE *wg);
+BOOLEAN AddHiddenHandshakeCookie(WSK_BUF *wsk, UINT8 *buffer, WG_DEVICE *wg);
 
-VOID AddHiddenData(NET_BUFFER *nb, WG_PEER *peer, BOOLEAN isKeepalive);
+VOID AddHiddenData(NET_BUFFER *nb, WG_PEER *peer, ULONG dataLen);
 
-#define QUIC_START_FIELDS UINT8 flags; UINT32_BE version;
-#define QUIC_END_FIELDS UINT8 token_len; UINT16_BE data_len;
+VOID HiddenRandomDriverEntry(VOID);
 
-PACKED_STRUCT
-struct QUIC_init
-{
-	QUIC_START_FIELDS
-	UINT8 DCID_len;
-	UINT8 DCID[8];
-	UINT8 SCID_len;
-	UINT8 SCID[3];
-	QUIC_END_FIELDS
-} END_PACKED_STRUCT;
+_IRQL_requires_max_(DISPATCH_LEVEL)
+UINT64 HiddenFastRandomU64(VOID);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID HiddenFastRandomBytes(_Out_writes_bytes_(Length) VOID *Buffer, _In_ SIZE_T Length);
 
 PACKED_STRUCT
-struct QUIC_resp {
-	QUIC_START_FIELDS
-	UINT8 DCID_len;
-	UINT8 DCID[3];
-	UINT8 SCID_len;
-	UINT8 SCID[3];
-	QUIC_END_FIELDS
-} END_PACKED_STRUCT;
-
-PACKED_STRUCT
-struct QUIC_cook {
-	QUIC_START_FIELDS
-	UINT8 DCID_len;
-	UINT8 DCID[3];
-	UINT8 SCID_len;
-	QUIC_END_FIELDS
-} END_PACKED_STRUCT;
-
-PACKED_STRUCT
-struct QUIC_data {
+struct quic_short_like {
 	UINT8 flags;
-	UINT8 DCID[3];
+	UINT8 noize;
 } END_PACKED_STRUCT;
 
-#define HIDDEN_NOIZE 31
-#define HIDDEN_HS_LEN (sizeof(struct QUIC_init) + HIDDEN_NOIZE)
+#define HIDDEN_NOIZE 63
+#define HIDDEN_HEADER_LEN (sizeof(struct quic_short_like) + HIDDEN_NOIZE)
 
-#endif 
+#endif

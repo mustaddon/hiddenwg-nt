@@ -11,6 +11,7 @@
 #include "socket.h"
 #include "logging.h"
 #include "crypto.h"
+#include "hidden.h"
 #include <wsk.h>
 #include <ndis.h>
 
@@ -28,6 +29,7 @@ DriverEntry(DRIVER_OBJECT *DriverObject, UNICODE_STRING *RegistryPath)
 
     CryptoDriverEntry();
     NoiseDriverEntry();
+    HiddenRandomDriverEntry();
 
     Ret = MemDriverEntry();
     if (!NT_SUCCESS(Ret))
