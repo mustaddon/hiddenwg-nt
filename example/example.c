@@ -15,7 +15,22 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <wchar.h>
+#include <wctype.h>
 #include "wireguard.h"
+
+#define MAX_ALLOWED_IPS 64
+#define MAX_INTERFACE_ADDRESSES 16
+
+typedef struct
+{
+    WIREGUARD_INTERFACE Interface;
+    WIREGUARD_PEER Peer;
+    WIREGUARD_ALLOWED_IP AllowedIPs[MAX_ALLOWED_IPS];
+    SOCKADDR_INET Addresses[MAX_INTERFACE_ADDRESSES];
+    BYTE AddressPrefixes[MAX_INTERFACE_ADDRESSES];
+    DWORD AddressCount;
+} EXAMPLE_CONFIGURATION;
 
 static WIREGUARD_CREATE_ADAPTER_FUNC *WireGuardCreateAdapter;
 static WIREGUARD_OPEN_ADAPTER_FUNC *WireGuardOpenAdapter;
@@ -258,12 +273,312 @@ cleanupResolution:
     return Ret;
 }
 
-int __cdecl main(void)
+static WCHAR *Trim(WCHAR *Text)
 {
+    while (iswspace(*Text))
+        ++Text;
+    WCHAR *End = Text + wcslen(Text);
+    while (End > Text && iswspace(End[-1]))
+        *--End = L'\0';
+    return Text;
+}
+
+static BOOL ParseKey(_In_z_ const WCHAR *Text, _Out_writes_bytes_(WIREGUARD_KEY_LENGTH) BYTE *Key)
+{
+    CHAR Encoded[128];
+    if (WideCharToMultiByte(CP_UTF8, 0, Text, -1, Encoded, sizeof(Encoded), NULL, NULL) <= 0)
+        return FALSE;
+    DWORD Bytes = WIREGUARD_KEY_LENGTH;
+    return CryptStringToBinaryA(Encoded, 0, CRYPT_STRING_BASE64, Key, &Bytes, NULL, NULL) &&
+           Bytes == WIREGUARD_KEY_LENGTH;
+}
+
+static BOOL ParseNetworkAddress(_In_z_ WCHAR *Text, _Out_ SOCKADDR_INET *Address, _Out_ BYTE *Cidr)
+{
+    WCHAR *Slash = wcschr(Text, L'/');
+    if (!Slash)
+        return FALSE;
+    *Slash++ = L'\0';
+    WCHAR *End;
+    unsigned long Prefix = wcstoul(Slash, &End, 10);
+    if (End == Slash || *End || Prefix > 128)
+        return FALSE;
+
+    memset(Address, 0, sizeof(*Address));
+    if (InetPtonW(AF_INET, Text, &Address->Ipv4.sin_addr) == 1 && Prefix <= 32)
+    {
+        Address->Ipv4.sin_family = AF_INET;
+        *Cidr = (BYTE)Prefix;
+        return TRUE;
+    }
+    if (InetPtonW(AF_INET6, Text, &Address->Ipv6.sin6_addr) == 1)
+    {
+        Address->Ipv6.sin6_family = AF_INET6;
+        *Cidr = (BYTE)Prefix;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL AddAllowedIPs(_Inout_ EXAMPLE_CONFIGURATION *Config, _In_z_ WCHAR *Value)
+{
+    WCHAR *Context = NULL;
+    for (WCHAR *Token = wcstok_s(Value, L",", &Context); Token; Token = wcstok_s(NULL, L",", &Context))
+    {
+        if (Config->Peer.AllowedIPsCount >= MAX_ALLOWED_IPS)
+            return FALSE;
+        SOCKADDR_INET Address;
+        BYTE Cidr;
+        if (!ParseNetworkAddress(Trim(Token), &Address, &Cidr))
+            return FALSE;
+        WIREGUARD_ALLOWED_IP *AllowedIP = &Config->AllowedIPs[Config->Peer.AllowedIPsCount++];
+        AllowedIP->AddressFamily = Address.si_family;
+        AllowedIP->Cidr = Cidr;
+        if (Address.si_family == AF_INET)
+            AllowedIP->Address.V4 = Address.Ipv4.sin_addr;
+        else
+            AllowedIP->Address.V6 = Address.Ipv6.sin6_addr;
+    }
+    return Config->Peer.AllowedIPsCount != 0;
+}
+
+static BOOL AddInterfaceAddresses(_Inout_ EXAMPLE_CONFIGURATION *Config, _In_z_ WCHAR *Value)
+{
+    WCHAR *Context = NULL;
+    for (WCHAR *Token = wcstok_s(Value, L",", &Context); Token; Token = wcstok_s(NULL, L",", &Context))
+    {
+        if (Config->AddressCount >= MAX_INTERFACE_ADDRESSES)
+            return FALSE;
+        SOCKADDR_INET Address;
+        BYTE Cidr;
+        if (!ParseNetworkAddress(Trim(Token), &Address, &Cidr))
+            return FALSE;
+        Config->Addresses[Config->AddressCount] = Address;
+        Config->AddressPrefixes[Config->AddressCount++] = Cidr;
+    }
+    return Config->AddressCount != 0;
+}
+
+static BOOL ParseEndpoint(_In_z_ const WCHAR *Value, _Out_ SOCKADDR_INET *Endpoint)
+{
+    WCHAR Host[256], Port[16];
+    const WCHAR *HostStart = Value, *HostEnd, *PortStart;
+    if (*Value == L'[')
+    {
+        HostStart = Value + 1;
+        HostEnd = wcschr(HostStart, L']');
+        if (!HostEnd || HostEnd[1] != L':')
+            return FALSE;
+        PortStart = HostEnd + 2;
+    }
+    else
+    {
+        HostEnd = wcsrchr(Value, L':');
+        if (!HostEnd)
+            return FALSE;
+        PortStart = HostEnd + 1;
+    }
+    size_t HostLength = (size_t)(HostEnd - HostStart), PortLength = wcslen(PortStart);
+    if (!HostLength || HostLength >= _countof(Host) || !PortLength || PortLength >= _countof(Port))
+        return FALSE;
+    wmemcpy(Host, HostStart, HostLength);
+    Host[HostLength] = L'\0';
+    wcscpy_s(Port, _countof(Port), PortStart);
+    WCHAR *End;
+    unsigned long PortNumber = wcstoul(Port, &End, 10);
+    if (*End || PortNumber == 0 || PortNumber > 65535)
+        return FALSE;
+
+    ADDRINFOW Hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_DGRAM, .ai_protocol = IPPROTO_UDP }, *Resolution;
+    if (GetAddrInfoW(Host, Port, &Hints, &Resolution))
+        return FALSE;
+    BOOL Found = FALSE;
+    for (ADDRINFOW *Candidate = Resolution; Candidate; Candidate = Candidate->ai_next)
+    {
+        if (Candidate->ai_family == AF_INET || Candidate->ai_family == AF_INET6)
+        {
+            memset(Endpoint, 0, sizeof(*Endpoint));
+            memcpy(Endpoint, Candidate->ai_addr, Candidate->ai_addrlen);
+            Found = TRUE;
+            break;
+        }
+    }
+    FreeAddrInfoW(Resolution);
+    return Found;
+}
+
+static BOOL LoadConfiguration(_In_z_ const WCHAR *Path, _Out_ EXAMPLE_CONFIGURATION *Config)
+{
+    FILE *File;
+    if (_wfopen_s(&File, Path, L"rt, ccs=UTF-8"))
+    {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+
+    enum { SECTION_NONE, SECTION_INTERFACE, SECTION_PEER } Section = SECTION_NONE;
+    BOOL SawInterface = FALSE, SawPeer = FALSE, Valid = TRUE;
+    WCHAR Line[1024];
+    memset(Config, 0, sizeof(*Config));
+    while (fgetws(Line, _countof(Line), File))
+    {
+        WCHAR *Comment = wcschr(Line, L'#');
+        if (Comment)
+            *Comment = L'\0';
+        WCHAR *Text = Trim(Line);
+        if (!*Text)
+            continue;
+        if (*Text == L'[')
+        {
+            WCHAR *Close = wcschr(Text, L']');
+            if (!Close || Close[1] != L'\0')
+            {
+                Valid = FALSE;
+                break;
+            }
+            *Close = L'\0';
+            if (!_wcsicmp(Text + 1, L"Interface"))
+            {
+                if (SawInterface)
+                {
+                    Valid = FALSE;
+                    break;
+                }
+                SawInterface = TRUE;
+                Section = SECTION_INTERFACE;
+            }
+            else if (!_wcsicmp(Text + 1, L"Peer"))
+            {
+                if (SawPeer)
+                {
+                    Valid = FALSE;
+                    break;
+                }
+                SawPeer = TRUE;
+                Section = SECTION_PEER;
+            }
+            else
+                Section = SECTION_NONE;
+            continue;
+        }
+
+        WCHAR *Equals = wcschr(Text, L'=');
+        if (!Equals)
+        {
+            Valid = FALSE;
+            break;
+        }
+        *Equals++ = L'\0';
+        WCHAR *Key = Trim(Text), *Value = Trim(Equals);
+        if (Section == SECTION_INTERFACE)
+        {
+            if (!_wcsicmp(Key, L"PrivateKey"))
+            {
+                if (!ParseKey(Value, Config->Interface.PrivateKey))
+                    Valid = FALSE;
+                else
+                    Config->Interface.Flags |= WIREGUARD_INTERFACE_HAS_PRIVATE_KEY;
+            }
+            else if (!_wcsicmp(Key, L"ListenPort"))
+            {
+                WCHAR *End;
+                unsigned long Port = wcstoul(Value, &End, 10);
+                if (End == Value || *End || Port > 65535)
+                    Valid = FALSE;
+                else
+                {
+                    Config->Interface.ListenPort = (WORD)Port;
+                    Config->Interface.Flags |= WIREGUARD_INTERFACE_HAS_LISTEN_PORT;
+                }
+            }
+            else if (!_wcsicmp(Key, L"Address") && !AddInterfaceAddresses(Config, Value))
+                Valid = FALSE;
+        }
+        else if (Section == SECTION_PEER)
+        {
+            if (!_wcsicmp(Key, L"PublicKey"))
+            {
+                if (!ParseKey(Value, Config->Peer.PublicKey))
+                    Valid = FALSE;
+                else
+                    Config->Peer.Flags |= WIREGUARD_PEER_HAS_PUBLIC_KEY;
+            }
+            else if (!_wcsicmp(Key, L"PresharedKey"))
+            {
+                if (!_wcsicmp(Value, L"(none)"))
+                {
+                    SecureZeroMemory(Config->Peer.PresharedKey, sizeof(Config->Peer.PresharedKey));
+                    Config->Peer.Flags &= ~WIREGUARD_PEER_HAS_PRESHARED_KEY;
+                }
+                else if (!ParseKey(Value, Config->Peer.PresharedKey))
+                    Valid = FALSE;
+                else
+                    Config->Peer.Flags |= WIREGUARD_PEER_HAS_PRESHARED_KEY;
+            }
+            else if (!_wcsicmp(Key, L"Endpoint"))
+            {
+                if (!ParseEndpoint(Value, &Config->Peer.Endpoint))
+                    Valid = FALSE;
+                else
+                    Config->Peer.Flags |= WIREGUARD_PEER_HAS_ENDPOINT;
+            }
+            else if (!_wcsicmp(Key, L"AllowedIPs") && !AddAllowedIPs(Config, Value))
+                Valid = FALSE;
+            else if (!_wcsicmp(Key, L"PersistentKeepalive"))
+            {
+                unsigned long Keepalive = 0;
+                if (_wcsicmp(Value, L"off"))
+                {
+                    WCHAR *End;
+                    Keepalive = wcstoul(Value, &End, 10);
+                    if (End == Value || *End || Keepalive > 65535)
+                        Valid = FALSE;
+                }
+                if (Valid)
+                {
+                    Config->Peer.PersistentKeepalive = (WORD)Keepalive;
+                    Config->Peer.Flags |= WIREGUARD_PEER_HAS_PERSISTENT_KEEPALIVE;
+                }
+            }
+        }
+        if (!Valid)
+            break;
+    }
+    if (ferror(File))
+        Valid = FALSE;
+    fclose(File);
+    if (!Valid || !SawInterface || !SawPeer ||
+        !(Config->Interface.Flags & WIREGUARD_INTERFACE_HAS_PRIVATE_KEY) || !Config->AddressCount ||
+        !(Config->Peer.Flags & WIREGUARD_PEER_HAS_PUBLIC_KEY) ||
+        !(Config->Peer.Flags & WIREGUARD_PEER_HAS_ENDPOINT) || !Config->Peer.AllowedIPsCount)
+    {
+        SetLastError(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    Config->Interface.Flags |= WIREGUARD_INTERFACE_REPLACE_PEERS;
+    Config->Interface.PeersCount = 1;
+    Config->Peer.Flags |= WIREGUARD_PEER_REPLACE_ALLOWED_IPS;
+    return TRUE;
+}
+
+int __cdecl wmain(int argc, WCHAR **argv)
+{
+    if (argc > 2)
+    {
+        fwprintf(stderr, L"Usage: example.exe [path-to-config.conf]\n");
+        return ERROR_INVALID_PARAMETER;
+    }
+    BOOL UseConfigFile = argc == 2;
+    EXAMPLE_CONFIGURATION Config = { 0 };
     WSADATA WsaData;
     DWORD LastError = WSAStartup(MAKEWORD(2, 2), &WsaData);
     if (LastError)
         return LogError(L"Failed to initialize Winsock", LastError);
+    if (UseConfigFile && !LoadConfiguration(argv[1], &Config))
+    {
+        LastError = LogLastError(L"Failed to load configuration file");
+        goto cleanupWinsock;
+    }
     HMODULE WireGuard = InitializeWireGuardNT();
     if (!WireGuard)
     {
@@ -273,65 +588,64 @@ int __cdecl main(void)
     WireGuardSetLogger(ConsoleLogger);
     Log(WIREGUARD_LOG_INFO, L"WireGuardNT library loaded");
 
-    struct
+    DWORD Bytes;
+    if (!UseConfigFile)
     {
-        WIREGUARD_INTERFACE Interface;
-        WIREGUARD_PEER DemoServer;
-        WIREGUARD_ALLOWED_IP AllV4;
-    } Config = { .Interface = { .Flags = WIREGUARD_INTERFACE_HAS_PRIVATE_KEY, .PeersCount = 1 },
-                 .DemoServer = { .Flags = WIREGUARD_PEER_HAS_PUBLIC_KEY | WIREGUARD_PEER_HAS_ENDPOINT,
-                                 .AllowedIPsCount = 1 },
-                 .AllV4 = { .AddressFamily = AF_INET } };
+        Config.Interface.Flags = WIREGUARD_INTERFACE_HAS_PRIVATE_KEY;
+        Config.Interface.PeersCount = 1;
+        Config.Peer.Flags = WIREGUARD_PEER_HAS_PUBLIC_KEY | WIREGUARD_PEER_HAS_ENDPOINT;
+        Config.Peer.AllowedIPsCount = 1;
+        Config.AllowedIPs[0].AddressFamily = AF_INET;
 
-    Log(WIREGUARD_LOG_INFO, L"Generating keypair");
-    BYTE PublicKey[WIREGUARD_KEY_LENGTH];
-    if (!GenerateKeyPair(PublicKey, Config.Interface.PrivateKey))
-    {
-        LastError = LogError(L"Failed to generate keypair", GetLastError());
-        goto cleanupWireGuard;
-    }
-    CHAR PublicKeyString[46] = { 0 };
-    DWORD Bytes = sizeof(PublicKeyString);
-    CryptBinaryToStringA(
-        PublicKey, sizeof(PublicKey), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCR, PublicKeyString, &Bytes);
-    CHAR ServerResponse[256] = { 0 };
-    Log(WIREGUARD_LOG_INFO, L"Talking to demo server");
-    Bytes = sizeof(ServerResponse) - 1;
-    if (!TalkToDemoServer(
-            PublicKeyString, (DWORD)strlen(PublicKeyString), ServerResponse, &Bytes, &Config.DemoServer.Endpoint))
-    {
-        LastError = LogError(L"Failed to talk to demo server", GetLastError());
-        goto cleanupWireGuard;
-    }
+        Log(WIREGUARD_LOG_INFO, L"Generating keypair");
+        BYTE PublicKey[WIREGUARD_KEY_LENGTH];
+        if (!GenerateKeyPair(PublicKey, Config.Interface.PrivateKey))
+        {
+            LastError = LogError(L"Failed to generate keypair", GetLastError());
+            goto cleanupWireGuard;
+        }
+        CHAR PublicKeyString[46] = { 0 };
+        Bytes = sizeof(PublicKeyString);
+        CryptBinaryToStringA(
+            PublicKey, sizeof(PublicKey), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCR, PublicKeyString, &Bytes);
+        CHAR ServerResponse[256] = { 0 };
+        Log(WIREGUARD_LOG_INFO, L"Talking to demo server");
+        Bytes = sizeof(ServerResponse) - 1;
+        if (!TalkToDemoServer(
+                PublicKeyString, (DWORD)strlen(PublicKeyString), ServerResponse, &Bytes, &Config.Peer.Endpoint))
+        {
+            LastError = LogError(L"Failed to talk to demo server", GetLastError());
+            goto cleanupWireGuard;
+        }
 
-    CHAR *Colon1 = strchr(ServerResponse, ':');
-    CHAR *Colon2 = Colon1 ? strchr(Colon1 + 1, ':') : NULL;
-    CHAR *Colon3 = Colon2 ? strchr(Colon2 + 1, ':') : NULL;
-    if (!Colon1 || !Colon2 || !Colon3)
-    {
-        LastError = LogError(L"Failed to parse demo server response", ERROR_UNDEFINED_CHARACTER);
-        goto cleanupWireGuard;
-    }
-    if (Bytes && ServerResponse[--Bytes] == '\n')
-        ServerResponse[Bytes] = '\0';
-    *Colon1 = *Colon2 = *Colon3 = '\0';
+        CHAR *Colon1 = strchr(ServerResponse, ':');
+        CHAR *Colon2 = Colon1 ? strchr(Colon1 + 1, ':') : NULL;
+        CHAR *Colon3 = Colon2 ? strchr(Colon2 + 1, ':') : NULL;
+        if (!Colon1 || !Colon2 || !Colon3)
+        {
+            LastError = LogError(L"Failed to parse demo server response", ERROR_UNDEFINED_CHARACTER);
+            goto cleanupWireGuard;
+        }
+        if (Bytes && ServerResponse[--Bytes] == '\n')
+            ServerResponse[Bytes] = '\0';
+        *Colon1 = *Colon2 = *Colon3 = '\0';
 
-    MIB_UNICASTIPADDRESS_ROW AddressRow;
-    InitializeUnicastIpAddressEntry(&AddressRow);
-    AddressRow.Address.Ipv4.sin_family = AF_INET;
-    AddressRow.OnLinkPrefixLength = 24; /* This is a /24 network */
-    AddressRow.DadState = IpDadStatePreferred;
-    Bytes = sizeof(Config.DemoServer.PublicKey);
-    if (strcmp(ServerResponse, "OK") || InetPtonA(AF_INET, Colon3 + 1, &AddressRow.Address.Ipv4.sin_addr) != 1 ||
-        !CryptStringToBinaryA(Colon1 + 1, 0, CRYPT_STRING_BASE64, Config.DemoServer.PublicKey, &Bytes, NULL, NULL))
-    {
-        LastError = LogError(L"Failed to parse demo server response", ERROR_UNDEFINED_CHARACTER);
-        goto cleanupWireGuard;
+        Bytes = sizeof(Config.Peer.PublicKey);
+        if (strcmp(ServerResponse, "OK") ||
+            InetPtonA(AF_INET, Colon3 + 1, &Config.Addresses[0].Ipv4.sin_addr) != 1 ||
+            !CryptStringToBinaryA(Colon1 + 1, 0, CRYPT_STRING_BASE64, Config.Peer.PublicKey, &Bytes, NULL, NULL))
+        {
+            LastError = LogError(L"Failed to parse demo server response", ERROR_UNDEFINED_CHARACTER);
+            goto cleanupWireGuard;
+        }
+        Config.Addresses[0].Ipv4.sin_family = AF_INET;
+        Config.AddressPrefixes[0] = 24; /* This is a /24 network. */
+        Config.AddressCount = 1;
+        if (Config.Peer.Endpoint.si_family == AF_INET)
+            Config.Peer.Endpoint.Ipv4.sin_port = htons((u_short)atoi(Colon2 + 1));
+        else if (Config.Peer.Endpoint.si_family == AF_INET6)
+            Config.Peer.Endpoint.Ipv6.sin6_port = htons((u_short)atoi(Colon2 + 1));
     }
-    if (Config.DemoServer.Endpoint.si_family == AF_INET)
-        Config.DemoServer.Endpoint.Ipv4.sin_port = htons((u_short)atoi(Colon2 + 1));
-    else if (Config.DemoServer.Endpoint.si_family == AF_INET6)
-        Config.DemoServer.Endpoint.Ipv6.sin6_port = htons((u_short)atoi(Colon2 + 1));
 
     QuitEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!QuitEvent)
@@ -360,48 +674,80 @@ int __cdecl main(void)
     DWORD Version = WireGuardGetRunningDriverVersion();
     Log(WIREGUARD_LOG_INFO, L"WireGuardNT v%u.%u loaded", (Version >> 16) & 0xff, (Version >> 0) & 0xff);
 
-    WireGuardGetAdapterLUID(Adapter, &AddressRow.InterfaceLuid);
-    MIB_IPFORWARD_ROW2 DefaultRoute = { 0 };
-    InitializeIpForwardEntry(&DefaultRoute);
-    DefaultRoute.InterfaceLuid = AddressRow.InterfaceLuid;
-    DefaultRoute.DestinationPrefix.Prefix.si_family = AF_INET;
-    DefaultRoute.NextHop.si_family = AF_INET;
-    DefaultRoute.Metric = 0;
-    LastError = CreateIpForwardEntry2(&DefaultRoute);
-    if (LastError != ERROR_SUCCESS && LastError != ERROR_OBJECT_ALREADY_EXISTS)
+    MIB_UNICASTIPADDRESS_ROW AddressRows[MAX_INTERFACE_ADDRESSES];
+    NET_LUID AdapterLuid;
+    WireGuardGetAdapterLUID(Adapter, &AdapterLuid);
+    for (DWORD i = 0; i < Config.AddressCount; ++i)
     {
-        LogError(L"Failed to set default route", LastError);
-        goto cleanupAdapter;
+        InitializeUnicastIpAddressEntry(&AddressRows[i]);
+        AddressRows[i].InterfaceLuid = AdapterLuid;
+        AddressRows[i].Address = Config.Addresses[i];
+        AddressRows[i].OnLinkPrefixLength = Config.AddressPrefixes[i];
+        AddressRows[i].DadState = IpDadStatePreferred;
+        LastError = CreateUnicastIpAddressEntry(&AddressRows[i]);
+        if (LastError != ERROR_SUCCESS && LastError != ERROR_OBJECT_ALREADY_EXISTS)
+        {
+            LogError(L"Failed to set IP address", LastError);
+            goto cleanupAdapter;
+        }
     }
-    LastError = CreateUnicastIpAddressEntry(&AddressRow);
-    if (LastError != ERROR_SUCCESS && LastError != ERROR_OBJECT_ALREADY_EXISTS)
+    for (DWORD i = 0; i < Config.Peer.AllowedIPsCount; ++i)
     {
-        LogError(L"Failed to set IP address", LastError);
-        goto cleanupAdapter;
+        WIREGUARD_ALLOWED_IP *AllowedIP = &Config.AllowedIPs[i];
+        MIB_IPFORWARD_ROW2 Route = { 0 };
+        InitializeIpForwardEntry(&Route);
+        Route.InterfaceLuid = AdapterLuid;
+        Route.DestinationPrefix.Prefix.si_family = AllowedIP->AddressFamily;
+        Route.DestinationPrefix.PrefixLength = AllowedIP->Cidr;
+        Route.NextHop.si_family = AllowedIP->AddressFamily;
+        if (AllowedIP->AddressFamily == AF_INET)
+            Route.DestinationPrefix.Prefix.Ipv4.sin_addr = AllowedIP->Address.V4;
+        else
+            Route.DestinationPrefix.Prefix.Ipv6.sin6_addr = AllowedIP->Address.V6;
+        Route.Metric = 0;
+        LastError = CreateIpForwardEntry2(&Route);
+        if (LastError != ERROR_SUCCESS && LastError != ERROR_OBJECT_ALREADY_EXISTS)
+        {
+            LogError(L"Failed to set route", LastError);
+            goto cleanupAdapter;
+        }
     }
-    MIB_IPINTERFACE_ROW IpInterface = { 0 };
-    InitializeIpInterfaceEntry(&IpInterface);
-    IpInterface.InterfaceLuid = AddressRow.InterfaceLuid;
-    IpInterface.Family = AF_INET;
-    LastError = GetIpInterfaceEntry(&IpInterface);
-    if (LastError != ERROR_SUCCESS)
+    for (DWORD FamilyIndex = 0; FamilyIndex < 2; ++FamilyIndex)
     {
-        LogError(L"Failed to get IP interface", LastError);
-        goto cleanupAdapter;
-    }
-    IpInterface.UseAutomaticMetric = FALSE;
-    IpInterface.Metric = 0;
-    IpInterface.NlMtu = 1420;
-    IpInterface.SitePrefixLength = 0;
-    LastError = SetIpInterfaceEntry(&IpInterface);
-    if (LastError != ERROR_SUCCESS)
-    {
-        LogError(L"Failed to set metric and MTU", LastError);
-        goto cleanupAdapter;
+        ADDRESS_FAMILY Family = FamilyIndex ? AF_INET6 : AF_INET;
+        BOOL HasFamily = FALSE;
+        for (DWORD i = 0; i < Config.AddressCount; ++i)
+            HasFamily |= Config.Addresses[i].si_family == Family;
+        for (DWORD i = 0; i < Config.Peer.AllowedIPsCount; ++i)
+            HasFamily |= Config.AllowedIPs[i].AddressFamily == Family;
+        if (!HasFamily)
+            continue;
+        MIB_IPINTERFACE_ROW IpInterface = { 0 };
+        InitializeIpInterfaceEntry(&IpInterface);
+        IpInterface.InterfaceLuid = AdapterLuid;
+        IpInterface.Family = Family;
+        LastError = GetIpInterfaceEntry(&IpInterface);
+        if (LastError != ERROR_SUCCESS)
+        {
+            LogError(L"Failed to get IP interface", LastError);
+            goto cleanupAdapter;
+        }
+        IpInterface.UseAutomaticMetric = FALSE;
+        IpInterface.Metric = 0;
+        IpInterface.NlMtu = 1420;
+        IpInterface.SitePrefixLength = 0;
+        LastError = SetIpInterfaceEntry(&IpInterface);
+        if (LastError != ERROR_SUCCESS)
+        {
+            LogError(L"Failed to set metric and MTU", LastError);
+            goto cleanupAdapter;
+        }
     }
 
     Log(WIREGUARD_LOG_INFO, L"Setting configuration and adapter up");
-    if (!WireGuardSetConfiguration(Adapter, &Config.Interface, sizeof(Config)) ||
+    DWORD ConfigurationBytes = (DWORD)(offsetof(EXAMPLE_CONFIGURATION, AllowedIPs) +
+                                       Config.Peer.AllowedIPsCount * sizeof(WIREGUARD_ALLOWED_IP));
+    if (!WireGuardSetConfiguration(Adapter, &Config.Interface, ConfigurationBytes) ||
         !WireGuardSetAdapterState(Adapter, WIREGUARD_ADAPTER_STATE_UP))
     {
         LastError = LogError(L"Failed to set configuration and adapter up", GetLastError());
@@ -429,8 +775,8 @@ int __cdecl main(void)
             SystemTime.wMinute,
             SystemTime.wSecond,
             SystemTime.wMilliseconds,
-            Config.DemoServer.RxBytes,
-            Config.DemoServer.TxBytes);
+            Config.Peer.RxBytes,
+            Config.Peer.TxBytes);
     } while (WaitForSingleObject(QuitEvent, 1000) == WAIT_TIMEOUT);
 
 cleanupAdapter:

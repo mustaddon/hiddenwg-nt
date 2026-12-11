@@ -6,6 +6,7 @@
 #include "interlocked.h"
 #include "containers.h"
 #include "device.h"
+#include "hidden.h"
 #include "ioctl.h"
 #include "messages.h"
 #include "peer.h"
@@ -157,7 +158,8 @@ SendNetBufferLists(
         }
 
         NET_BUFFER_LIST *CloneNbl = MemAllocateNetBufferListWithClonedGeometry(
-            Nbl, sizeof(MESSAGE_DATA) + NoiseEncryptedLen(0) + MESSAGE_PADDING_MULTIPLE - 1);
+            Nbl,
+            sizeof(MESSAGE_DATA) + NoiseEncryptedLen(0) + MESSAGE_PADDING_MULTIPLE - 1 + HIDDEN_HEADER_LEN);
         if (!CloneNbl)
         {
             NET_BUFFER_LIST_STATUS(Nbl) = NDIS_STATUS_RESOURCES;
